@@ -1,0 +1,149 @@
+# SKILL-HUB Docker Compose
+# Simplified for skill-sharing platform
+# Max RAM: ~2GB | Max CPU: ~4 cores
+
+x-db: &db
+  image: postgres:15-alpine
+  deploy:
+    resources:
+      limits: {cpus: '0.3', memory: 192M}
+      reservations: {memory: 96M}
+  healthcheck:
+    interval: 45s
+    timeout: 3s
+    retries: 2
+  logging:
+    driver: "json-file"
+    options:
+      max-size: "10m"
+      max-file: "2"
+
+x-svc: &svc
+  build: {context: .}
+  deploy:
+    resources:
+      limits: {cpus: '0.4', memory: 96M}
+      reservations: {memory: 48M}
+  restart: unless-stopped
+  logging:
+    driver: "json-file"
+    options:
+      max-size: "5m"
+      max-file: "2"
+
+services:
+  # ========== DATABASES ==========
+  
+  # Auth Database
+  auth-db:
+    <<: *db
+    environment: {POSTGRES_USER: authuser, POSTGRES_PASSWORD: authpass, POSTGRES_DB: auth_db}
+    ports: ["5432:5432"]
+    volumes: [auth-db-data:/var/lib/postgresql/data]
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U authuser"]}
+    shm_size: 64m
+
+  # Skills Database (formerly course-db)
+  skill-db:
+    <<: *db
+    environment: {POSTGRES_USER: skilluser, POSTGRES_PASSWORD: skillpass, POSTGRES_DB: skill_db}
+    ports: ["5433:5432"]
+    volumes: [skill-db-data:/var/lib/postgresql/data]
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U skilluser"]}
+    shm_size: 64m
+
+  # Notification Database
+  notification-db:
+    <<: *db
+    environment: {POSTGRES_USER: notifyuser, POSTGRES_PASSWORD: notifypass, POSTGRES_DB: notification_db}
+    ports: ["5436:5432"]
+    volumes: [notification-db-data:/var/lib/postgresql/data]
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U notifyuser"]}
+    shm_size: 64m
+
+  # ========== MICROSERVICES ==========
+  
+  # Auth Service
+  auth-service:
+    <<: *svc
+    build: {dockerfile: auth_service/Dockerfile}
+    ports: ["8001:8001"]
+    depends_on: 
+      auth-db: {condition: service_healthy}
+      notification-service: {condition: service_started}
+    environment:
+      NOTIFICATION_SERVICE_URL: http://notification-service:8006
+      DATABASE_URL: postgresql://authuser:authpass@auth-db:5432/auth_db
+      JWT_SECRET: your-secret-key
+      JWT_ALGORITHM: HS256
+      ACCESS_TOKEN_EXPIRE_MINUTES: 1440
+
+  # Skill Service (formerly Course Service)
+  course-service:
+    <<: *svc
+    build: {dockerfile: course_service/Dockerfile}
+    ports: ["8002:8002"]
+    depends_on: {skill-db: {condition: service_healthy}}
+    environment: {DATABASE_URL: postgresql://skilluser:skillpass@skill-db:5432/skill_db}
+
+  # User Service
+  user-service:
+    <<: *svc
+    build: {dockerfile: user_service/Dockerfile}
+    ports: ["8005:8005"]
+    depends_on: {auth-db: {condition: service_healthy}}
+    environment: {DATABASE_URL: postgresql://authuser:authpass@auth-db:5432/auth_db}
+
+  # Notification Service
+  notification-service:
+    <<: *svc
+    build: {dockerfile: notification_service/Dockerfile}
+    ports: ["8006:8006"]
+    depends_on: {notification-db: {condition: service_healthy}}
+    environment:
+      DATABASE_URL: postgresql://notifyuser:notifypass@notification-db:5432/notification_db
+      SMTP_SERVER: ${SMTP_SERVER:-smtp.gmail.com}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      FROM_EMAIL: ${FROM_EMAIL:-noreply@skillhub.com}
+
+  # ========== API GATEWAY ==========
+  api-gateway:
+    build:
+      context: .
+      dockerfile: api_gateway/Dockerfile
+    ports: ["8000:8000"]
+    restart: unless-stopped
+    depends_on: [auth-service, course-service, user-service, notification-service]
+    deploy:
+      resources:
+        limits: {cpus: '0.5', memory: 192M}
+    logging:
+      driver: "json-file"
+      options: {max-size: "10m", max-file: "2"}
+    environment:
+      AUTH_SERVICE_URL: http://auth-service:8001
+      COURSE_SERVICE_URL: http://course-service:8002
+      USER_SERVICE_URL: http://user-service:8005
+      NOTIFICATION_SERVICE_URL: http://notification-service:8006
+
+  # ========== FRONTEND ==========
+  frontend-service:
+    build:
+      context: ./frontend_service
+      dockerfile: Dockerfile
+    ports: ["5173:5173"]
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits: {cpus: '0.4', memory: 192M}
+    depends_on: [api-gateway]
+    logging:
+      driver: "json-file"
+      options: {max-size: "5m", max-file: "1"}
+
+volumes:
+  auth-db-data:
+  skill-db-data:
+  notification-db-data:
